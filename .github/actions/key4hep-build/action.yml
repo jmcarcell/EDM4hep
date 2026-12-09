@@ -1,0 +1,269 @@
+name: Key4hep build
+description: Build and test using the Key4hep stack
+
+inputs:
+  build_type:
+    description: release or nightly or other
+    required: true
+  image:
+    description: alma9, alma10, ubuntu22, ubuntu24 or ubuntu26
+    required: true
+  stack:
+    description: key4hep or devkey or full path to the setup script
+    required: false
+    default: devkey
+  cvmfs_cache:
+    description: Cache the CVMFS client cache between runs (true or false)
+    required: false
+    default: 'true'
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set date for cache key
+      shell: bash
+      run: echo "NOW=$(date +'%Y-%m-%d')" >> $GITHUB_ENV
+
+    - name: Check if the CVMFS cache can be used
+      id: cvmfs-check
+      if: inputs.cvmfs_cache == 'true'
+      shell: bash
+      run: |
+        if [ ! -d /etc/cvmfs ]; then
+          echo "CVMFS is not installed, not caching it"
+        elif grep -q '^cvmfs2 ' /proc/mounts; then
+          echo "A CVMFS repository is already mounted, not caching CVMFS"
+        else
+          echo "enabled=true" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Restore the CVMFS cache
+      id: cvmfs-cache
+      if: steps.cvmfs-check.outputs.enabled == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /var/lib/cvmfs-alien
+        key: cvmfs-${{ inputs.build_type }}-${{ inputs.image }}-${{ env.NOW }}-test
+        restore-keys: |
+          cvmfs-${{ inputs.build_type }}-${{ inputs.image }}-
+
+    - name: Configure the CVMFS cache
+      if: steps.cvmfs-check.outputs.enabled == 'true'
+      shell: bash
+      run: |
+        set -e
+        mkdir -p /var/lib/cvmfs-alien
+        # Files that are not read during the job are removed before saving
+        find /var/lib/cvmfs-alien -type f -exec touch -a -d @0 {} +
+        chown -R cvmfs:cvmfs /var/lib/cvmfs-alien
+        cat >> /etc/cvmfs/default.local <<EOF
+        CVMFS_ALIEN_CACHE=/var/lib/cvmfs-alien
+        CVMFS_QUOTA_LIMIT=-1
+        CVMFS_SHARED_CACHE=no
+        EOF
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /home/runner/.cache/ccache
+        key: ${{ inputs.build_type }}-${{ inputs.image }}-${{ env.NOW }}-test
+        restore-keys: |
+          ${{ inputs.build_type }}-${{ inputs.image }}
+
+    - name: Setup ccache
+      shell: bash
+      run: |
+        set -e
+        export CCACHE_DIR=/root/.cache/ccache
+        export CCACHE_SLOPPINESS=include_file_ctime,include_file_mtime
+        ccache --set-config=max_size=500M
+        ccache -z
+
+    - name: Setup the Key4hep stack
+      shell: bash
+      run: |
+        set -e
+        if [ -x "$(command -v mold)" ]; then
+          rm /usr/bin/ld
+          ln -s /usr/bin/mold /usr/bin/ld
+          echo "Using the mold linker"
+        fi
+        if [[ "${{ inputs.stack }}" =~ cvmfs ]]; then
+          source ${{ inputs.stack }}
+        elif [ "${{ inputs.build_type }}" = "release" ]; then
+          source /cvmfs/sw.hsf.org/key4hep/setup.sh
+        elif [ "${{ inputs.build_type }}" = "nightly" ]; then
+          source /cvmfs/sw-nightlies.hsf.org/key4hep/setup.sh
+        else
+          echo "Unknown build type"
+          exit 1
+        fi
+        if [[ "$KEY4HEP_STACK" == *"hsf.org"* ]]; then
+          if command -v mold &>/dev/null; then
+            mimalloc=$(echo $(dirname $(dirname $(dirname $(dirname $(which mold)))))/mimalloc/*/lib*/libmimalloc.so)
+          fi
+        else
+          mimalloc_found=""
+          IFS=: read -ra dirs <<< "$LD_LIBRARY_PATH"
+          for dir in "${dirs[@]}"; do
+            candidate="$dir/libmimalloc.so"
+            if [ -f "$candidate" ]; then
+              mimalloc_found="$candidate"
+              break
+            fi
+          done
+          mimalloc="$mimalloc_found"
+        fi
+        if [ -f "$mimalloc" ]; then
+          export LD_PRELOAD=$mimalloc
+          echo "Using mimalloc: $mimalloc"
+        else
+          echo "mimalloc not found, using default allocator"
+        fi
+        declare -p | grep -Ev 'BASHOPTS|BASH_VERSINFO|EUID|PPID|SHELLOPTS|UID' > /env.sh
+        echo cd $GITHUB_WORKSPACE >> /env.sh
+
+    - name: Pre-build setup
+      shell: bash
+      run: |
+        set -e
+        source /env.sh
+        if command -v k4_local_repo >/dev/null 2>&1; then
+          k4_local_repo
+        fi
+        mkdir -p build
+        if [ -f .github/workflows/.key4hep-build-env ]; then
+          echo 'Sourcing .key4hep-build-env'
+          echo '----------------------------------'
+          cat .github/workflows/.key4hep-build-env
+          echo '----------------------------------'
+          source .github/workflows/.key4hep-build-env
+        fi
+        declare -p | grep -Ev 'BASHOPTS|BASH_VERSINFO|EUID|PPID|SHELLOPTS|UID' > /env.sh
+        echo cd $GITHUB_WORKSPACE/build >> /env.sh
+
+    - name: CMake configure
+      shell: bash
+      run: |
+        set -e
+        source /env.sh
+        # Use C++23 when the compiler in the stack is GCC 15 or newer,
+        # fall back to C++20 otherwise
+        if command -v g++ >/dev/null 2>&1; then
+          GCC_MAJOR=$(g++ -dumpversion | cut -d. -f1)
+          if [ "$GCC_MAJOR" -ge 15 ]; then
+            CXX_STANDARD="23"
+          else
+            CXX_STANDARD="20"
+          fi
+        else
+          CXX_STANDARD="20"
+        fi
+        echo "Using C++ standard ${CXX_STANDARD} (GCC major version: ${GCC_MAJOR:-unknown})"
+        set -x
+        cmake .. \
+          -DCMAKE_CXX_STANDARD=${CXX_STANDARD} \
+          -DCMAKE_INSTALL_PREFIX=../install \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_CXX_FLAGS="-Werror -Wno-error=cpp -Wno-error=deprecated-declarations" \
+          -G Ninja \
+          ${K4_CMAKE_EXTRA_ARGS}
+        set +x
+
+    - name: Build
+      shell: bash
+      run: |
+        set -e
+        source /env.sh
+        time ninja -k0 install
+        ccache -s
+
+    - name: Test
+      shell: bash
+      run: |
+        set -e
+        source /env.sh
+        if [[ $KEY4HEP_STACK == *"devkey"* ]]; then
+          export PATH=$GITHUB_WORKSPACE/install/bin:$PATH
+          export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/install/lib:$GITHUB_WORKSPACE/install/lib64:$LD_LIBRARY_PATH
+          export ROOT_INCLUDE_PATH=$GITHUB_WORKSPACE/install/include:$ROOT_INCLUDE_PATH
+          export CPATH=$GITHUB_WORKSPACE/install/include:$CPATH
+          export PYTHONPATH=$GITHUB_WORKSPACE/install/lib/python*/site-packages:$GITHUB_WORKSPACE/install/python:$PYTHONPATH
+        fi
+        ctest -j $(nproc) --output-on-failure
+
+    - name: Prune the CVMFS cache
+      if: ${{ !cancelled() && steps.cvmfs-check.outputs.enabled == 'true' && steps.cvmfs-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request' }}
+      shell: bash
+      run: |
+        set -e
+        total=$(find /var/lib/cvmfs-alien -type f | wc -l)
+        unused=$(find /var/lib/cvmfs-alien -type f -atime +10000 | wc -l)
+        echo "CVMFS cache: $total files, $unused not used in this job"
+        if [ "$unused" -lt "$total" ]; then
+          find /var/lib/cvmfs-alien -type f -atime +10000 -delete
+        fi
+        du -sh /var/lib/cvmfs-alien
+
+    - name: Save the CVMFS cache
+      if: ${{ !cancelled() && steps.cvmfs-check.outputs.enabled == 'true' && steps.cvmfs-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /var/lib/cvmfs-alien
+        key: cvmfs-${{ inputs.build_type }}-${{ inputs.image }}-${{ env.NOW }}-test
+
+    - name: Upload CTest logs
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: CTest logs_${{ inputs.build_type }}_${{ inputs.image }}_run${{ github.run_id }}_attempt${{ github.run_attempt }}
+        path: |
+          build/Testing/Temporary
+          !build/Testing/Temporary/CTestCostData.txt
+        if-no-files-found: warn
+        retention-days: 3
+
+    - name: Upload EDM4hep file
+      if: github.repository == 'key4hep/EDM4hep'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: EDM4hep example files (TTree and RNTuple)
+        path: |
+          build/test/edm4hep_example.root
+          build/test/edm4hep_example_rntuple.root
+        retention-days: 7
+        overwrite: true
+
+    - name: Upload CLDConfig files
+      if: github.repository == 'key4hep/CLDConfig'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: CLD ROOT files
+        path: |
+          ${{ github.workspace }}/CLDConfig/rec_test_edm4hep_aida.root
+          ${{ github.workspace }}/CLDConfig/rec_test_edm4hep_REC.edm4hep.root
+        retention-days: 7
+        overwrite: true
+
+    - name: Upload FCC-config file
+      if: github.repository == 'HEP-FCC/FCC-config'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ALLEGRO and IDEA sim-digi-reco files
+        path: |
+          build/ALLEGRO_o1_v03_digi.root
+          build/ALLEGRO_o2_v01_digi.root
+          build/IDEA_o1_v03_digi.root
+          build/IDEA_o2_v01_digi_reco.root
+        retention-days: 7
+        overwrite: true
+
+    - name: Upload k4Generators files
+      if: ${{ !cancelled() && github.repository == 'key4hep/k4GeneratorsConfig' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: k4GeneratorsConfig_report_${{ matrix.build_type }}_${{ matrix.image }}
+        path: |
+          test/Run-Cards/*.dat
+          test/Run-Cards/*.root
+        retention-days: 7
+        overwrite: true

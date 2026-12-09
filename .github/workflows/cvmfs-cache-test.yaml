@@ -26,60 +26,20 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      CVMFS_ALIEN_CACHE_DIR: /var/lib/cvmfs-alien
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
-
-    - name: Set date for cache key
-      run: echo "NOW=$(date +'%Y-%m-%d')" >> $GITHUB_ENV
-
-    - name: Restore CVMFS cache
-      id: cvmfs-cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ env.CVMFS_ALIEN_CACHE_DIR }}
-        key: cvmfs-${{ matrix.build_type }}-${{ matrix.image }}-${{ env.NOW }}
-        restore-keys: |
-          cvmfs-${{ matrix.build_type }}-${{ matrix.image }}-
-
-    - name: Configure CVMFS alien cache
-      run: |
-        set -e
-        mkdir -p $CVMFS_ALIEN_CACHE_DIR
-        chown -R cvmfs:cvmfs $CVMFS_ALIEN_CACHE_DIR
-        du -sh $CVMFS_ALIEN_CACHE_DIR
-        cat >> /etc/cvmfs/default.local <<EOF
-        CVMFS_ALIEN_CACHE=$CVMFS_ALIEN_CACHE_DIR
-        CVMFS_QUOTA_LIMIT=-1
-        CVMFS_SHARED_CACHE=no
-        EOF
-        sed -i '/CVMFS_DEBUGLOG/d' /etc/cvmfs/default.local
-        cat /etc/cvmfs/default.local
-
     - name: Mount CVMFS
       run: /mount.sh
-
     - uses: key4hep/key4hep-actions/cache-external-data@main
-    - uses: key4hep/key4hep-actions/key4hep-build@main
+    - uses: ./.github/actions/key4hep-build
       with:
         build_type: ${{ matrix.build_type }}
         image: ${{ matrix.image }}
-
     - name: CVMFS statistics
       if: ${{ !cancelled() }}
       run: |
         for repo in $(ls /cvmfs); do
-          echo "::group::$repo"
-          cvmfs_config stat -v $repo || true
-          echo "::endgroup::"
+          echo "$repo: $(cvmfs_talk -i $repo cache instance 2>&1 | head -1)"
+          cvmfs_config stat -v $repo | grep -E "Usage: .*open|Transfer"
         done
-        du -sh $CVMFS_ALIEN_CACHE_DIR
-        find $CVMFS_ALIEN_CACHE_DIR -type f | wc -l
-
-    - name: Save CVMFS cache
-      if: ${{ !cancelled() && steps.cvmfs-cache.outputs.cache-hit != 'true' }}
-      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ env.CVMFS_ALIEN_CACHE_DIR }}
-        key: cvmfs-${{ matrix.build_type }}-${{ matrix.image }}-${{ env.NOW }}
+        du -sh /var/lib/cvmfs-alien
